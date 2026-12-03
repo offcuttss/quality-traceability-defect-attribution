@@ -29,6 +29,11 @@ async def main():
     results = []  # 记录检查结果
 
     def check(name, cond, extra=""):  # 内部函数：记录一项检查
+        """记录一项端到端检查结果并即时打印。
+        入参：name - 检查项名称；cond - 判定条件；extra - 附加说明。
+        出参：None，副作用是追加到 results 并打印。
+        失败时：不会失败，仅记录失败标记。
+        """
         results.append((name, bool(cond), extra))  # 追加结果
         print(("[PASS] " if cond else "[FAIL] ") + name + ("  " + str(extra) if extra else ""))  # 打印
 
@@ -84,7 +89,19 @@ async def main():
         check("user 查审计被拒绝", r.json()["ok"] is False)  # 校验
         # 15. 知识库统计
         r = await client.get("/api/kb/stats", headers=admin_header)  # 知识库统计
-        check("知识库有节点和边", r.json()["data"]["nodes"] > 0 and r.json()["data"]["edges"] > 0)  # 校验
+        stats = r.json()["data"]  # 取统计
+        check("知识库有节点和边", stats["nodes"] > 0 and stats["edges"] > 0)  # 校验
+        # 16. AI 链路：向量库已构建（证明知识库-向量检索真实接入）
+        check("向量库已构建相似案例", stats["vector_cases"] > 0, "案例数=" + str(stats["vector_cases"]))  # 校验向量
+        # 17. AI 链路：正常批次归因带事实引用并标注模型来源
+        r = await client.post("/api/trace/query", json={"batch_no": "B-260202", "scenario": "normal"}, headers=admin_header)  # 正常批次
+        suggestion = r.json()["data"]["data"]["suggestion"]  # 取归因建议
+        trace_steps = r.json()["data"]["steps"]  # 取执行轨迹
+        check("归因建议含事实引用", len(suggestion["fact_refs"]) > 0)  # 校验引用
+        check("归因轨迹标注模型来源", any("规则引擎" in s["action"] or "Ollama" in s["action"] for s in trace_steps))  # 校验轨迹
+        # 18. LLM 模块可导入且遵循配置开关（默认关时不发起网络请求）
+        from app.llm import is_enabled as llm_is_enabled, chat as llm_chat  # 导入 LLM 模块
+        check("LLM 遵循配置开关且安全降级", llm_is_enabled() is False and llm_chat([{"role": "user", "content": "test"}]) is None)  # 校验关闭时不发请求
 
     passed = sum(1 for _, ok_flag, _ in results if ok_flag)  # 统计通过数
     print("\n结果：{}/{} 项通过".format(passed, len(results)))  # 打印总结

@@ -58,6 +58,11 @@ def run_trace(user, batch_no, scenario="normal", request_text=""):
     graph = get_graph()  # 获取知识图谱
 
     def step(agent, action, detail):  # 内部函数：记录一步轨迹
+        """记录一步 Harness 执行轨迹，便于重建处理链。
+        入参：agent - 执行主体；action - 动作；detail - 说明。
+        出参：None，副作用是向 steps 追加一条记录。
+        失败时：不会失败。
+        """
         steps.append({"step": len(steps) + 1, "agent": agent, "action": action, "detail": detail})  # 追加轨迹
 
     step("入口与权限控制", "校验输入", "只处理本场景批次，所有输出保留来源")  # 记录入口步骤
@@ -100,8 +105,10 @@ def run_trace(user, batch_no, scenario="normal", request_text=""):
         _audit(batch_no, data["data_version"], [data["trace_reason"]], "转人工核对：" + trigger)  # 审计留痕
         return {"status": "manual", "summary": trigger, "data": data, "steps": steps, "code": "MANUAL_REQUIRED"}  # 返回转人工
 
-    suggestion = registry.tool_diagnose(batch_no, graph)  # 调用归因辅助工具
-    step("归因辅助", "生成带引用提示", suggestion["suggestion"])  # 记录建议
+    suggestion = registry.tool_diagnose(batch_no, graph)  # 调用归因辅助工具（图谱+向量+Ollama）
+    engine_name = "Ollama 本地模型" if suggestion.get("model_used") else "规则引擎降级"  # 标记本次归因来源
+    step("归因辅助", "生成带引用提示（" + engine_name + "）", suggestion["suggestion"])  # 记录建议与模型来源
+    step("知识库检索", "相似案例引用", str(len(suggestion["fact_refs"])) + " 条事实引用（含向量检索案例）")  # 记录向量检索贡献
     # 关键逻辑：AI 建议不覆盖原记录，只追加审计（f15），且低于门限转人工
     if suggestion["confidence"] < cfg["redlines"]["low_confidence_to_manual"]:  # 置信度不足
         append_manual(connect(), batch_no, "归因置信度低于门限", "唐映秋", "2026-11-19T12:00:00")  # 转人工

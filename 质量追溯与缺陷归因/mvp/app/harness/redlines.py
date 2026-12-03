@@ -17,6 +17,11 @@ class RedlineHit(Exception):  # 红线命中异常
     失败时：无（异常本身就是失败信号）。
     """
     def __init__(self, code, reason):  # 构造函数
+        """初始化红线异常。
+        入参：code - 红线码；reason - 中文原因。
+        出参：无（构造函数）。
+        失败时：不会失败，仅赋值。
+        """
         self.code = code  # 红线码
         self.reason = reason  # 中文原因
         super().__init__(reason)  # 调用父类构造，设置异常消息

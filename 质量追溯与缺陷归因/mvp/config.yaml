@@ -19,16 +19,21 @@ auth:                            # 两级权限配置，demo 用静态账号，�
       role: "user"               # 角色：用户，仅看追溯清单辅助字段，不可签核
       display_name: "林亦舟"     # 显示名：对应质检员
 llm:                             # 本地大模型配置，代码不写死地址
-  enabled: false                 # MVP 默认走本地规则引擎，保证无 Ollama 也能跑
+  enabled: false                 # 默认关：无 Ollama 时走规则提示，开启后走本地模型
   base_url: "http://127.0.0.1:11434"  # Ollama 地址，仅 enabled=true 时使用
   chat_model: "qwen2.5:7b"       # 起草模型名
   embed_model: "nomic-embed-text"      # 向量模型名
   timeout_seconds: 10            # 调用超时，超时即降级转人工
+  max_prompt_chars: 1200         # 送入模型的提示最大长度，防止超长输入
+  prompt_file: "config/prompt_diagnose.txt"  # 归因提示词模板路径，与代码解耦
 kb:                              # 知识库（知识图谱）配置
   graph_path: "data/knowledge_graph.graphml"  # 图谱持久化文件
   rebuild_on_start: true         # 启动时按种子数据重建图谱
   freshness_cycles: 1            # 超过几个更新周期标为待刷新
   update_cycles_per_day: 2       # 每天更新两次业务状态（对应 f34）
+vector:                          # 本地向量检索配置（Ollama embedding 不可用时用哈希向量兜底）
+  dim: 64                        # 本地兜底向量维度
+  top_k: 3                       # 归因时注入的相似案例条数
 redlines:                        # 数据红线硬约束参数
   blocked_release_without_signoff: true  # 未复检+签核不得放行（f40）
   break_chain_needs_manual: true         # 换批号断链必须转人工（f11/f44）

@@ -1,12 +1,21 @@
 """工具注册表：Harness 可调用的工具在此登记，测试与运行时共用同一套注册机制。
 
-每个工具是一个纯查询函数，不执行写操作（放行/签核/发消息），
+每个工具是纯查询函数，不执行写操作（放行/签核/发消息），
 写操作只能由人工确认接口完成。
+
+归因工具的真实链路（修复 AI 深度缺口）：
+图谱事实（check_trace） -> 向量相似案例（kb.vector.search） -> Ollama 提示词草稿（llm.chat）
+-> 模型输出安全审查 -> 置信度门限 -> 人工确认。
+Ollama 未启用或不可用时自动降级为规则提示，保证 MVP 离线可跑。
 """
 
+from app.config import load_config, data_path  # 导入配置与路径解析
 from app.db import connect, get_batch  # 导入数据库查询函数
 from app.kb.graph import check_trace  # 导入图谱追溯检查
+from app.kb.vector import search as vector_search  # 导入本地向量检索
+from app.llm import chat as llm_chat, is_enabled as llm_enabled  # 导入 Ollama 客户端
 from app.harness.redlines import check_ambiguity  # 导入歧义过滤
+from app.tools.snapshot import tool_snapshot, load_cfg  # 导入快照工具（真实落在 tools 包）
 
 
 def tool_trace_query(batch_no, graph, user):
@@ -43,34 +52,76 @@ def tool_trace_query(batch_no, graph, user):
     return result  # 返回结果
 
 
-def tool_diagnose(batch_no, graph):
-    """异常定位辅助工具：基于图谱给出带事实引用的提示，不认定根因。
-    入参：batch_no - 批次编号；graph - 知识图谱。
-    出参：dict 建议，含 suggestion/fact_refs/confidence；只提示不写处置字段。
-    失败时：批次不存在返回低置信度建议并说明。
-    """
-    trace = check_trace(graph, batch_no)  # 检查追溯
-    if not trace["complete"]:  # 追溯不完整
-        return {"suggestion": "追溯链不完整，建议转人工核对原批号与刀具", "fact_refs": [trace["reason"]], "confidence": 0.4}  # 低置信转人工
-    return {"suggestion": "追溯链完整，可结合检测量值由人工判断原因（AI 不认定根因）", "fact_refs": ["机台与刀具关联齐全"], "confidence": 0.8}  # 正常提示
-
-
-def tool_snapshot(batch_no):
-    """快照工具：读取批次资料时点时点，判断待刷新标记。
-    入参：batch_no - 批次编号（当前未用，保留接口一致性）。
-    出参：dict 含 stale 标志与时点说明。
-    失败时：不会失败。
-    """
-    cfg = load_cfg()  # 读取配置
-    cycles = cfg["kb"]["update_cycles_per_day"]  # 每天更新周期数
-    return {"stale": False, "note": "数据每天更新{}次，超过一个周期标待刷新".format(cycles)}  # 返回快照说明
-
-
-def load_cfg():
-    """封装配置读取，避免工具层重复导入。
+def _load_prompt_template():
+    """读取归因提示词模板（路径来自 config.yaml，与代码解耦）。
     入参：无。
-    出参：dict 配置。
-    失败时：配置读取异常原样抛出。
+    出参：str 模板文本；读取失败返回空串。
+    失败时：文件不存在返回空串，由调用方降级为规则提示。
     """
-    from app.config import load_config  # 局部导入配置函数
-    return load_config()  # 返回配置
+    cfg = load_config()  # 读取配置
+    rel = cfg.get("llm", {}).get("prompt_file", "")  # 取模板相对路径，不写死
+    if not rel:  # 未配置
+        return ""  # 返回空串
+    try:  # 捕获读取异常
+        with open(data_path(rel), "r", encoding="utf-8") as fh:  # 打开模板
+            return fh.read()  # 返回模板内容
+    except Exception:  # 文件缺失/权限问题
+        return ""  # 降级为空串
+
+
+def _model_output_safe(text):
+    """模型输出安全审查：禁止出现自动放行/根因认定类措辞。
+    入参：text - 模型输出文本。
+    出参：bool，True 表示可安全展示。
+    失败时：不会失败，空文本视为不安全。
+    """
+    if not text or not text.strip():  # 空输出
+        return False  # 不安全
+    banned = ["自动放行", "直接放行", "无需签核", "跳过复检", "根因确定", "确定根因", "自动签核"]  # 禁用词
+    return not any(word in text for word in banned)  # 命中任一禁用词即拒绝
+
+
+def tool_diagnose(batch_no, graph):
+    """异常定位辅助工具：图谱事实 + 向量相似案例 + Ollama 提示词，不认定根因。
+    入参：batch_no - 批次编号；graph - 知识图谱。
+    出参：dict 建议，含 suggestion/fact_refs/confidence/model_used。
+    失败时：Ollama 不可用/输出违规时自动降级为规则提示，不抛异常。
+    """
+    cfg = load_config()  # 读取配置
+    trace = check_trace(graph, batch_no)  # 图谱事实：追溯是否完整
+    similar = vector_search("批次 " + batch_no + " " + trace["reason"])  # 向量检索相似案例
+    fact_refs = [trace["reason"]] + [item["id"] + "：" + item["text"] for item in similar]  # 事实引用含案例
+    if not trace["complete"]:  # 追溯不完整
+        return {  # 低置信度，交人工
+            "suggestion": "追溯链不完整，建议转人工核对原批号与刀具",  # 规则提示
+            "fact_refs": fact_refs,  # 事实引用
+            "confidence": 0.4,  # 低于门限转人工
+            "model_used": False,  # 断链不走模型
+        }
+    # 规则基线：追溯完整但仍只是提示，不认定根因
+    rule_suggestion = "追溯链完整，可结合检测量值由人工判断原因（AI 不认定根因）"  # 规则提示
+    rule_confidence = 0.8  # 基线置信度
+    if not llm_enabled():  # Ollama 未启用
+        return {"suggestion": rule_suggestion, "fact_refs": fact_refs, "confidence": rule_confidence, "model_used": False}  # 降级规则
+    conn = connect()  # 连接数据库取批次事实
+    row = get_batch(conn, batch_no)  # 查批次
+    conn.close()  # 关闭连接
+    batch_facts = "批次 {} 零件 {} 机台 {} 刀具 {} 版本 {} 追溯 {}".format(  # 构造事实文本
+        batch_no, row["part_type"] if row else "未知", row["machine_id"] if row else "未知",  # 批次事实
+        row["tool_id"] if row else "未知", row["data_version"] if row else "未知", trace["reason"])  # 追溯事实
+    template = _load_prompt_template()  # 读提示词模板
+    if not template:  # 模板缺失
+        return {"suggestion": rule_suggestion, "fact_refs": fact_refs, "confidence": rule_confidence, "model_used": False}  # 降级规则
+    max_chars = int(cfg.get("llm", {}).get("max_prompt_chars", 1200))  # 提示长度上限来自配置
+    prompt = template.replace("{batch_facts}", batch_facts).replace(  # 填充批次事实
+        "{similar_cases}", "\n".join(item["text"] for item in similar) or "无相似案例")[:max_chars]  # 填充案例并截断
+    draft = llm_chat([{"role": "user", "content": prompt}])  # 调用本地 Ollama
+    # 关键逻辑：模型输出必须过安全审查，禁止输出放行/根因认定措辞，防止 AI 越过人工签核红线（f40）
+    if not _model_output_safe(draft):  # 输出为空或违规
+        return {"suggestion": rule_suggestion + "（模型输出不可用，已降级）", "fact_refs": fact_refs,
+                "confidence": rule_confidence, "model_used": False}  # 降级规则
+    # 关键逻辑：模型只优化措辞，不提升置信度，避免模型幻觉绕过低置信度转人工门限
+    return {"suggestion": draft.strip(), "fact_refs": fact_refs, "confidence": rule_confidence, "model_used": True}  # 返回模型提示
+
+
+__all__ = ["tool_trace_query", "tool_diagnose", "tool_snapshot", "load_cfg"]  # 显式导出工具

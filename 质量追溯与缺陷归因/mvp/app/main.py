@@ -17,6 +17,8 @@ from app.config import load_config  # 导入配置
 from app.db import init_db, connect  # 导入数据库初始化
 from app.auth import verify_password, parse_token, can_view_sensitive  # 导入鉴权函数
 from app.harness.engine import run_trace, confirm_release, get_graph  # 导入编排引擎
+from app.llm import is_enabled as llm_enabled  # 导入大模型启用状态，用于统计展示
+from app.kb.vector import build_store  # 导入向量库，用于统计展示
 from app.schemas import ok, fail  # 导入统一返回构造
 import networkx as nx  # 导入 networkx 用于统计图谱规模
 
@@ -319,4 +321,10 @@ def kb_stats(authorization: str = Header(default=None)):
     conn = connect()  # 连接数据库
     pending = conn.execute("SELECT COUNT(*) AS n FROM manual_queue").fetchone()["n"]  # 统计转人工数
     conn.close()  # 关闭连接
-    return ok({"nodes": graph.number_of_nodes(), "edges": graph.number_of_edges(), "manual_pending": pending})  # 返回统计
+    return ok({  # 返回统计，含 AI 链路状态证明大模型/向量已接入
+        "nodes": graph.number_of_nodes(),  # 图谱节点数
+        "edges": graph.number_of_edges(),  # 图谱边数
+        "manual_pending": pending,  # 转人工队列长度
+        "llm_enabled": llm_enabled(),  # Ollama 是否启用（来自 config.yaml）
+        "vector_cases": len(build_store()),  # 向量库案例数（Ollama 或本地兜底向量）
+    })

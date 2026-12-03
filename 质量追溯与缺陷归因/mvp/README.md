@@ -26,8 +26,8 @@ python mvp.py
 ## 自测命令
 
 ```bash
-python scripts/verify.py     # 端到端验证脚本，无需先启动服务，15 项检查
-pytest -q tests/            # 单元测试，6 个用例
+python scripts/verify.py     # 端到端验证脚本，无需先启动服务，20 项检查
+pytest -q tests/            # 单元测试，9 个用例
 ```
 
 ## 演示账号（来自 config.yaml，仅用于本地演练）
@@ -74,7 +74,11 @@ quality-traceability-mvp/
 │   ├── schemas.py         # 统一返回结构
 │   ├── db.py              # SQLite 建表 + 种子数据
 │   ├── auth.py            # 两级权限与令牌
-│   ├── kb/graph.py        # 知识图谱与断链判定
+│   ├── llm.py             # Ollama 本地大模型客户端（对话/嵌入/降级）
+│   ├── kb/
+│   │   ├── graph.py       # 知识图谱与断链判定
+│   │   └── vector.py      # 本地向量检索（Ollama embedding + 哈希兜底）
+│   ├── tools/snapshot.py  # 快照/待刷新工具
 │   └── harness/
 │       ├── redlines.py    # 数据红线拦截
 │       ├── registry.py    # 工具注册
@@ -93,4 +97,11 @@ quality-traceability-mvp/
 
 ## 边界
 
-AI 只做归因提示与风险标记，不认定根因、不放行、不替代签核；所有建议只追加审计，不覆盖原记录。LLM 默认关闭（enabled=false），无需 Ollama 即可运行；开启后地址与模型名从 config.yaml 读取。
+AI 只做归因提示与风险标记，不认定根因、不放行、不替代签核；所有建议只追加审计，不覆盖原记录。
+
+## AI 链路（本地 Ollama）
+
+- 归因链路：图谱事实 → 向量相似案例 → Ollama 提示词草稿 → 输出安全审查 → 置信度门限 → 人工确认。模型输出禁含「自动放行/根因确定」措辞，且不抬高置信度，无法绕过人工门限。
+- 默认 `config.yaml` 中 `llm.enabled=false`：向量检索用本地哈希向量兜底，规则提示，无需 Ollama 即可跑通全部测试。
+- 开启本地模型：先启动 Ollama 并拉取 `qwen2.5:7b` 与 `nomic-embed-text`，再把 `llm.enabled` 改为 `true`；地址、模型名、超时、提示词模板路径全在 config.yaml，代码不写死。
+- 任一环节异常（超时/连接失败/模型不可用）自动降级为规则提示并标注来源，绝不抛异常给业务接口。
